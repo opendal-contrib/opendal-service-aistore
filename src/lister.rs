@@ -56,16 +56,7 @@ impl oio::PageList for AistoreLister {
     async fn next_page(&self, ctx: &mut oio::PageContext) -> Result<()> {
         let (uuid, continuation_token) = decode_page_token(&ctx.token);
 
-        // AIStore's non-recursive mode (`LsNoRecursion`) treats a non-empty prefix
-        // without a trailing '/' as a folder name rather than a key prefix. When
-        // listing a partial key prefix non-recursively, query its parent folder
-        // and filter matching relative paths locally.
-        let (query_path, filter_prefix) =
-            if !self.recursive && !self.path.is_empty() && !self.path.ends_with('/') {
-                (get_parent(&self.path), true)
-            } else {
-                (self.path.as_str(), false)
-            };
+        let (query_path, filter_prefix) = plan_list_query(&self.path);
 
         let abs_prefix = if query_path == "/" || query_path.is_empty() {
             build_absolute_path(&self.core.root, "")
@@ -84,13 +75,9 @@ impl oio::PageList for AistoreLister {
         let resp = self.core.list_page(&self.ctx, &msg).await?;
         if !resp.status().is_success() {
             // When an object exists at `foo` and a caller lists or stats `foo/`,
-            // AIStore's POSIX mountpath walker fails with 500 `cannot walk non-directory`.
+            // AIStore's POSIX mountpath walker fails with 500 `cannot Walk non-directory`.
             // Treat that as an absent directory (zero entries).
-            if resp.status() == StatusCode::INTERNAL_SERVER_ERROR
-                && query_path.ends_with('/')
-                && String::from_utf8_lossy(&resp.body().to_bytes())
-                    .contains("cannot walk non-directory")
-            {
+            if is_walk_non_directory_error(resp.status(), query_path, &resp.body().to_bytes()) {
                 ctx.done = true;
                 ctx.token.clear();
                 return Ok(());
@@ -109,7 +96,9 @@ impl oio::PageList for AistoreLister {
         }
 
         for item in page.entries {
-            let (mut rel_path, meta) = entry_into_parts(&self.core.root, item)?;
+            let Some((mut rel_path, meta)) = entry_into_parts(&self.core.root, item) else {
+                continue;
+            };
             if rel_path.is_empty() {
                 rel_path = "/".to_string();
             }
@@ -123,8 +112,41 @@ impl oio::PageList for AistoreLister {
     }
 }
 
-fn entry_into_parts(root: &str, item: ListObjectEntry) -> Result<(String, Metadata)> {
+/// Compute the AIStore query path and whether entries must be filtered locally
+/// against `path`.
+///
+/// AIStore's mountpath walker can narrow a partial prefix (without trailing
+/// `/`) to an existing directory (omitting sibling keys like `ab.txt` when
+/// `a/1.txt` exists) and strips a trailing `*` from prefixes (matching
+/// `report.csv` for `report*`). Querying the parent directory for partial
+/// prefixes and filtering relative paths locally enforces literal prefix
+/// semantics in both recursive and non-recursive listings.
+fn plan_list_query(path: &str) -> (&str, bool) {
+    if path.is_empty() || path == "/" {
+        (path, false)
+    } else if !path.ends_with('/') {
+        (get_parent(path), true)
+    } else {
+        (path, true)
+    }
+}
+
+fn is_walk_non_directory_error(status: StatusCode, query_path: &str, body: &[u8]) -> bool {
+    status == StatusCode::INTERNAL_SERVER_ERROR
+        && query_path.ends_with('/')
+        && String::from_utf8_lossy(body)
+            .to_ascii_lowercase()
+            .contains("cannot walk non-directory")
+}
+
+fn entry_into_parts(root: &str, item: ListObjectEntry) -> Option<(String, Metadata)> {
     let is_dir = (item.flags & ENTRY_IS_DIR) != 0 || item.name.ends_with('/');
+    let root_prefix = &root[1..];
+    let normalized_name = item.name.trim_start_matches('/');
+    if !normalized_name.starts_with(root_prefix) {
+        return None;
+    }
+
     let mut rel_path = build_relative_path(root, &item.name);
 
     let mut meta = if is_dir {
@@ -142,14 +164,7 @@ fn entry_into_parts(root: &str, item: ListObjectEntry) -> Result<(String, Metada
         meta.version(version);
     }
 
-    if let Some(atime) = item.atime
-        && !atime.is_empty()
-        && let Ok(ts) = atime.parse::<Timestamp>()
-    {
-        meta.last_modified(ts);
-    }
-
-    Ok((rel_path, meta.build()))
+    Some((rel_path, meta.build()))
 }
 
 fn encode_page_token(uuid: &str, continuation_token: &str) -> String {
@@ -163,5 +178,55 @@ fn decode_page_token(token: &str) -> (String, String) {
     match token.split_once('\n') {
         Some((uuid, cont)) => (uuid.to_string(), cont.to_string()),
         None => (String::new(), token.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_list_query_uses_parent_for_partial_and_wildcard_prefixes() {
+        assert_eq!(plan_list_query(""), ("", false));
+        assert_eq!(plan_list_query("/"), ("/", false));
+        assert_eq!(plan_list_query("dir/"), ("dir/", true));
+        assert_eq!(plan_list_query("a"), ("/", true));
+        assert_eq!(plan_list_query("dir/a"), ("dir/", true));
+        assert_eq!(plan_list_query("report*"), ("/", true));
+        assert_eq!(plan_list_query("dir/report*"), ("dir/", true));
+    }
+
+    #[test]
+    fn detects_aistore_v52_walk_non_directory_error_case_insensitively() {
+        let body = br#"{"status":500,"message":"cannot Walk non-directory: /ais/disk0/@ais/test/%ob/b.txt"}"#;
+        assert!(is_walk_non_directory_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "b.txt/",
+            body
+        ));
+        assert!(!is_walk_non_directory_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "b.txt",
+            body
+        ));
+        assert!(!is_walk_non_directory_error(
+            StatusCode::BAD_REQUEST,
+            "b.txt/",
+            body
+        ));
+    }
+
+    #[test]
+    fn entry_into_parts_omits_atime_as_last_modified() {
+        let item: ListObjectEntry = serde_json::from_str(
+            r#"{"name":"root/a/1.txt","size":"42","atime":"2026-12-28T13:00:00Z","version":"1","flags":64}"#,
+        )
+        .unwrap();
+
+        let (rel, meta) = entry_into_parts("/root/", item).unwrap();
+        assert_eq!(rel, "a/1.txt");
+        assert_eq!(meta.content_length(), 42);
+        assert_eq!(meta.version(), Some("1"));
+        assert_eq!(meta.last_modified(), None);
     }
 }

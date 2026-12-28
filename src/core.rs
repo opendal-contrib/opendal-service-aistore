@@ -41,13 +41,10 @@ const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 const SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_');
 
 /// AIStore HEAD v2 requested property set (`api/apc/lsmsg.go`).
-const HEAD_V2_PROPS: &str = "checksum,atime,version,custom,last-modified,etag";
+const HEAD_V2_PROPS: &str = "checksum,version,custom,last-modified,etag";
 
 /// AIStore list-objects requested property set.
-const LIST_PROPS: &str = "name,size,checksum,atime,version";
-
-/// Go `time.RFC3339` layout requested in `ListObjectsMsg.time_format`.
-const LIST_TIME_FORMAT: &str = "2006-01-02T15:04:05Z07:00";
+const LIST_PROPS: &str = "name,size,checksum,version";
 
 /// AIStore `apc.LsNoRecursion` (`1 << 11 = 2048`).
 pub const LS_FLAG_NO_RECURSION: &str = "2048";
@@ -86,6 +83,22 @@ impl Debug for AistoreCore {
     }
 }
 
+/// Rejects logical paths containing `.` or `..` segments.
+///
+/// OpenDAL's path normalization preserves `..` segments verbatim, whereas HTTP
+/// transports (such as `reqwest`) parse request URIs as URLs that resolve dot
+/// segments and could otherwise target a different object or bucket.
+pub fn validate_object_path(path: &str) -> Result<()> {
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "AIStore paths cannot contain '.' or '..' segments",
+        )
+        .with_context("path", path));
+    }
+    Ok(())
+}
+
 impl AistoreCore {
     fn bucket_query(&self) -> String {
         let mut q = format!(
@@ -99,12 +112,13 @@ impl AistoreCore {
         q
     }
 
-    pub fn object_url(&self, path: &str, extra_query: Option<&str>) -> String {
+    pub fn object_url(&self, path: &str, extra_query: Option<&str>) -> Result<String> {
+        validate_object_path(path)?;
         let abs_path = build_absolute_path(&self.root, path);
         let encoded_bucket = utf8_percent_encode(&self.bucket, SEGMENT_ENCODE_SET);
         let encoded_obj = utf8_percent_encode(&abs_path, PATH_ENCODE_SET);
         let base_query = self.bucket_query();
-        match extra_query {
+        Ok(match extra_query {
             Some(extra) if !extra.is_empty() => format!(
                 "{}/v1/objects/{}/{}?{}&{}",
                 self.endpoint, encoded_bucket, encoded_obj, base_query, extra
@@ -113,7 +127,7 @@ impl AistoreCore {
                 "{}/v1/objects/{}/{}?{}",
                 self.endpoint, encoded_bucket, encoded_obj, base_query
             ),
-        }
+        })
     }
 
     pub fn bucket_url(&self) -> String {
@@ -128,7 +142,8 @@ impl AistoreCore {
 
     /// Formats the AIStore destination `uname` (`{provider}/{ns_uname}/{bucket}/{objname}`)
     /// expected by `PUT /v1/objects/...?object_to=<uname>` (`cmn/bck.go`).
-    pub fn copy_dst_uname(&self, dst_path: &str) -> String {
+    pub fn copy_dst_uname(&self, dst_path: &str) -> Result<String> {
+        validate_object_path(dst_path)?;
         let abs_dst = build_absolute_path(&self.root, dst_path);
         let ns_uname = match self.namespace.as_deref() {
             None | Some("") => "@#".to_string(),
@@ -136,7 +151,10 @@ impl AistoreCore {
             Some(ns) if ns.starts_with('#') => format!("@{ns}"),
             Some(ns) => format!("@#{ns}"),
         };
-        format!("{}/{}/{}/{}", self.provider, ns_uname, self.bucket, abs_dst)
+        Ok(format!(
+            "{}/{}/{}/{}",
+            self.provider, ns_uname, self.bucket, abs_dst
+        ))
     }
 
     fn with_auth(&self, mut req: http::request::Builder) -> http::request::Builder {
@@ -148,7 +166,7 @@ impl AistoreCore {
 
     pub async fn head(&self, ctx: &OperationContext, path: &str) -> Result<Response<Buffer>> {
         let extra = format!("props={HEAD_V2_PROPS}");
-        let url = self.object_url(path, Some(&extra));
+        let url = self.object_url(path, Some(&extra))?;
         let req = self
             .with_auth(Request::head(url))
             .extension(Operation::Stat)
@@ -164,7 +182,7 @@ impl AistoreCore {
         path: &str,
         range: BytesRange,
     ) -> Result<Response<HttpBody>> {
-        let url = self.object_url(path, None);
+        let url = self.object_url(path, None)?;
         let mut req = self.with_auth(Request::get(url));
 
         if !range.is_full() {
@@ -194,7 +212,7 @@ impl AistoreCore {
         args: &OpWrite,
         body: Buffer,
     ) -> Result<Response<Buffer>> {
-        let url = self.object_url(path, None);
+        let url = self.object_url(path, None)?;
         let mut req = self
             .with_auth(Request::put(url))
             .header(header::CONTENT_LENGTH, body.len());
@@ -232,7 +250,7 @@ impl AistoreCore {
     }
 
     pub async fn delete(&self, ctx: &OperationContext, path: &str) -> Result<Response<Buffer>> {
-        let url = self.object_url(path, None);
+        let url = self.object_url(path, None)?;
         let req = self
             .with_auth(Request::delete(url))
             .extension(Operation::Delete)
@@ -248,12 +266,12 @@ impl AistoreCore {
         from: &str,
         to: &str,
     ) -> Result<Response<Buffer>> {
-        let dst_uname = self.copy_dst_uname(to);
+        let dst_uname = self.copy_dst_uname(to)?;
         let extra = format!(
             "object_to={}",
             utf8_percent_encode(&dst_uname, SEGMENT_ENCODE_SET)
         );
-        let url = self.object_url(from, Some(&extra));
+        let url = self.object_url(from, Some(&extra))?;
         let req = self
             .with_auth(Request::put(url))
             .header(header::CONTENT_LENGTH, 0)
@@ -410,7 +428,6 @@ pub struct ListObjectsMsg {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pagesize: Option<usize>,
     pub flags: &'static str,
-    pub time_format: &'static str,
 }
 
 impl ListObjectsMsg {
@@ -428,7 +445,6 @@ impl ListObjectsMsg {
             continuation_token,
             pagesize,
             flags: if recursive { "0" } else { LS_FLAG_NO_RECURSION },
-            time_format: LIST_TIME_FORMAT,
         }
     }
 }
@@ -448,8 +464,6 @@ pub struct ListObjectEntry {
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_u64_from_opt_str")]
     pub size: u64,
-    #[serde(default)]
-    pub atime: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
@@ -505,23 +519,60 @@ mod tests {
     fn object_url_encodes_special_chars_and_query_params() {
         let core = test_core(Some("#ns"));
         assert_eq!(
-            core.object_url("dir/a b?#+.txt", Some("props=name,size")),
+            core.object_url("dir/a b?#+.txt", Some("props=name,size"))
+                .unwrap(),
             "http://127.0.0.1:8080/v1/objects/datasets/root/dir/a%20b%3F%23%2B.txt?provider=ais&namespace=%23ns&props=name,size"
         );
+        assert_eq!(
+            core.object_url("dir/.hidden/a..b.txt", None).unwrap(),
+            "http://127.0.0.1:8080/v1/objects/datasets/root/dir/.hidden/a..b.txt?provider=ais&namespace=%23ns"
+        );
+        assert_eq!(
+            core.object_url("dir/%2e%2e/file.txt", None).unwrap(),
+            "http://127.0.0.1:8080/v1/objects/datasets/root/dir/%252e%252e/file.txt?provider=ais&namespace=%23ns"
+        );
+    }
+
+    #[test]
+    fn rejects_dot_segments_in_object_url_and_copy_dst() {
+        let core = test_core(None);
+        for bad in [
+            "..",
+            "../secret.txt",
+            "dir/../secret.txt",
+            "dir/..",
+            ".",
+            "a/./b",
+        ] {
+            assert_eq!(
+                core.object_url(bad, None).unwrap_err().kind(),
+                ErrorKind::Unsupported,
+                "path={bad:?}"
+            );
+            assert_eq!(
+                core.copy_dst_uname(bad).unwrap_err().kind(),
+                ErrorKind::Unsupported,
+                "path={bad:?}"
+            );
+        }
     }
 
     #[test]
     fn copy_dst_uname_formats_global_local_and_remote_namespaces() {
         assert_eq!(
-            test_core(None).copy_dst_uname("dst/file.bin"),
+            test_core(None).copy_dst_uname("dst/file.bin").unwrap(),
             "ais/@#/datasets/root/dst/file.bin"
         );
         assert_eq!(
-            test_core(Some("#team")).copy_dst_uname("dst/file.bin"),
+            test_core(Some("#team"))
+                .copy_dst_uname("dst/file.bin")
+                .unwrap(),
             "ais/@#team/datasets/root/dst/file.bin"
         );
         assert_eq!(
-            test_core(Some("@remote#team")).copy_dst_uname("dst/file.bin"),
+            test_core(Some("@remote#team"))
+                .copy_dst_uname("dst/file.bin")
+                .unwrap(),
             "ais/@remote#team/datasets/root/dst/file.bin"
         );
     }

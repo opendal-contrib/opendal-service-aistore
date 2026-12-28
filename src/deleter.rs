@@ -18,6 +18,7 @@ use http::StatusCode;
 
 use super::core::AistoreCore;
 use super::core::parse_error;
+use super::core::validate_object_path;
 use opendal_core::raw::*;
 use opendal_core::*;
 
@@ -34,6 +35,8 @@ impl AistoreDeleter {
 
 impl oio::OneShotDelete for AistoreDeleter {
     async fn delete_once(&self, path: String, _args: OpDelete) -> Result<()> {
+        validate_object_path(&path)?;
+
         // AIStore has no directory objects and rejects trailing '/' names.
         if path.ends_with('/') {
             return Ok(());

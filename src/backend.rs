@@ -23,6 +23,7 @@ use super::config::AistoreConfig;
 use super::core::AistoreCore;
 use super::core::parse_error;
 use super::core::parse_object_metadata;
+use super::core::validate_object_path;
 use super::deleter::AistoreDeleter;
 use super::endpoint::parse_http_endpoint;
 use super::lister::AistoreLister;
@@ -140,6 +141,12 @@ impl Builder for AistoreBuilder {
                 .with_context("service", AISTORE_SCHEME));
         };
 
+        if bucket == "." || bucket == ".." || bucket.contains('/') {
+            return Err(Error::new(ErrorKind::ConfigInvalid, "bucket is invalid")
+                .with_operation("Builder::build")
+                .with_context("service", AISTORE_SCHEME));
+        }
+
         let provider = self
             .config
             .provider
@@ -156,6 +163,14 @@ impl Builder for AistoreBuilder {
             .map(String::from);
 
         let root = normalize_root(&self.config.root.unwrap_or_default());
+        if root.split('/').any(|seg| seg == "..") {
+            return Err(Error::new(
+                ErrorKind::ConfigInvalid,
+                "root cannot contain '..' segments",
+            )
+            .with_operation("Builder::build")
+            .with_context("service", AISTORE_SCHEME));
+        }
         debug!("backend use root {root}");
 
         let authorization = self
@@ -230,6 +245,8 @@ impl Service for AistoreBackend {
     }
 
     async fn stat(&self, ctx: &OperationContext, path: &str, _args: OpStat) -> Result<RpStat> {
+        validate_object_path(path)?;
+
         if path == "/" {
             return Ok(RpStat::new(MetadataBuilder::dir().build()));
         }
@@ -251,6 +268,8 @@ impl Service for AistoreBackend {
     }
 
     fn read(&self, ctx: &OperationContext, path: &str, _args: OpRead) -> Result<Self::Reader> {
+        validate_object_path(path)?;
+
         if path.ends_with('/') {
             return Err(Error::new(
                 ErrorKind::IsADirectory,
@@ -266,6 +285,8 @@ impl Service for AistoreBackend {
     }
 
     fn write(&self, ctx: &OperationContext, path: &str, args: OpWrite) -> Result<Self::Writer> {
+        validate_object_path(path)?;
+
         if path.ends_with('/') {
             return Err(Error::new(
                 ErrorKind::IsADirectory,
@@ -289,6 +310,8 @@ impl Service for AistoreBackend {
     }
 
     fn list(&self, ctx: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
+        validate_object_path(path)?;
+
         Ok(oio::PageLister::new(AistoreLister::new(
             self.core.clone(),
             ctx.clone(),
@@ -305,6 +328,9 @@ impl Service for AistoreBackend {
         to: &str,
         args: OpCopy,
     ) -> Result<Self::Copier> {
+        validate_object_path(from)?;
+        validate_object_path(to)?;
+
         if from.ends_with('/') || to.ends_with('/') {
             return Err(Error::new(
                 ErrorKind::IsADirectory,
@@ -394,5 +420,88 @@ mod tests {
             .endpoint("http://127.0.0.1:8080")
             .build();
         assert_eq!(missing_bucket.unwrap_err().kind(), ErrorKind::ConfigInvalid);
+
+        for bad_bucket in [".", "..", "a/b"] {
+            let err = AistoreBuilder::default()
+                .endpoint("http://127.0.0.1:8080")
+                .bucket(bad_bucket)
+                .build()
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
+        }
+
+        let bad_root = AistoreBuilder::default()
+            .endpoint("http://127.0.0.1:8080")
+            .bucket("test")
+            .root("/a/../b/")
+            .build();
+        assert_eq!(bad_root.unwrap_err().kind(), ErrorKind::ConfigInvalid);
+    }
+
+    #[tokio::test]
+    async fn operations_reject_parent_dir_segments() {
+        let backend = AistoreBuilder::default()
+            .endpoint("http://127.0.0.1:8080")
+            .bucket("test")
+            .build()
+            .unwrap();
+        let ctx = OperationContext::new();
+
+        assert_eq!(
+            backend
+                .stat(&ctx, "a/../b.txt", OpStat::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            backend
+                .read(&ctx, "a/../b.txt", OpRead::default())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            backend
+                .write(&ctx, "a/../b.txt", OpWrite::default())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            backend
+                .copy(&ctx, "a/../b.txt", "dst.txt", OpCopy::default())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            backend
+                .copy(&ctx, "src.txt", "a/../dst.txt", OpCopy::default())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            backend
+                .list(&ctx, "a/../", OpList::default())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        let mut deleter = backend.delete(&ctx).unwrap();
+        assert_eq!(
+            oio::Delete::delete(&mut deleter, "a/../b.txt", OpDelete::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
     }
 }

@@ -221,12 +221,45 @@ async fn list_non_recursive_recursive_prefix_and_paginated() -> Result<()> {
         BTreeSet::from(["a/".to_string(), "ab.txt".to_string()])
     );
 
-    // Recursive listing with pagination (limit=2).
-    let recursive: BTreeSet<String> = op
-        .list_with("")
+    // Recursive listing with partial prefix must include both `a/...` and `ab.txt`.
+    let recursive_prefix_a: BTreeSet<String> = op
+        .list_with("a")
         .recursive(true)
-        .limit(2)
         .await?
+        .into_iter()
+        .filter(|e| e.metadata().is_file())
+        .map(|e| e.path().to_string())
+        .collect();
+    assert_eq!(
+        recursive_prefix_a,
+        BTreeSet::from([
+            "a/1.txt".to_string(),
+            "a/2.txt".to_string(),
+            "a/sub/3.txt".to_string(),
+            "ab.txt".to_string(),
+        ])
+    );
+
+    // Trailing `*` prefix must be matched literally, not treated as a wildcard.
+    op.write("report.csv", b"csv".as_slice()).await?;
+    op.write("report*1.txt", b"star".as_slice()).await?;
+    let literal_star: BTreeSet<String> = op
+        .list_with("report*")
+        .recursive(true)
+        .await?
+        .into_iter()
+        .map(|e| e.path().to_string())
+        .collect();
+    assert_eq!(literal_star, BTreeSet::from(["report*1.txt".to_string()]));
+    op.delete("report.csv").await?;
+    op.delete("report*1.txt").await?;
+
+    // Recursive listing with pagination (limit=2) and no `atime` mapped to `last_modified`.
+    let recursive_entries = op.list_with("").recursive(true).limit(2).await?;
+    for entry in &recursive_entries {
+        assert_eq!(entry.metadata().last_modified(), None);
+    }
+    let recursive: BTreeSet<String> = recursive_entries
         .into_iter()
         .filter(|e| e.metadata().is_file())
         .map(|e| e.path().to_string())
@@ -238,6 +271,17 @@ async fn list_non_recursive_recursive_prefix_and_paginated() -> Result<()> {
             .map(|s| (*s).to_string())
             .collect::<BTreeSet<_>>()
     );
+
+    // Parent directory segments must be rejected rather than resolved by HTTP URL parsing.
+    assert_eq!(
+        op.read("a/../b.txt").await.unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        op.delete("a/../b.txt").await.unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(op.read("b.txt").await?.to_bytes().as_ref(), b"b.txt");
 
     // Listing a file path with a trailing slash should return empty, not a 500 error.
     let file_as_dir = op.list("b.txt/").await?;
