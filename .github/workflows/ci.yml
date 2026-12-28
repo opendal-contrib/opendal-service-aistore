@@ -1,0 +1,120 @@
+# Copyright 2026 opendal-contrib authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Format, Clippy & Unit Tests (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.95", "stable"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: matrix.toolchain == 'stable'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit and doc tests
+        run: cargo test
+
+      - name: Check rustdoc
+        if: matrix.toolchain == 'stable'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps
+
+  behavior:
+    name: AIStore Behavior Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Start AIStore cluster
+        working-directory: fixtures/aistore
+        run: |
+          docker compose -f docker-compose.yml up -d
+          for i in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:51080/v1/health?readiness=true" >/dev/null 2>&1 && \
+               curl -fsS "http://127.0.0.1:51081/v1/health?readiness=true" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          if ! curl -fsS "http://127.0.0.1:51080/v1/health?readiness=true" || \
+             ! curl -fsS "http://127.0.0.1:51081/v1/health?readiness=true"; then
+            docker compose -f docker-compose.yml ps
+            docker compose -f docker-compose.yml logs
+            exit 1
+          fi
+          curl -fsS -X POST "http://127.0.0.1:51080/v1/buckets/test?provider=ais" \
+            -H "Content-Type: application/json" \
+            -d '{"action":"create-bck"}'
+
+      - name: Run behavior tests
+        env:
+          OPENDAL_AISTORE_ENDPOINT: http://127.0.0.1:51080
+          OPENDAL_AISTORE_BUCKET: test
+          OPENDAL_AISTORE_PROVIDER: ais
+          OPENDAL_AISTORE_ROOT: /
+        run: cargo test --test behavior -- --ignored --nocapture
+
+      - name: Dump AIStore logs on failure
+        if: failure()
+        working-directory: fixtures/aistore
+        run: |
+          docker compose -f docker-compose.yml ps
+          docker compose -f docker-compose.yml logs
+
+      - name: Stop AIStore cluster
+        if: always()
+        working-directory: fixtures/aistore
+        run: docker compose -f docker-compose.yml down -v
