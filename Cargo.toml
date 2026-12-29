@@ -1,0 +1,51 @@
+# Copyright 2026 opendal-contrib authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "opendal-service-aistore"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Community-supported NVIDIA AIStore service implementation for Apache OpenDAL"
+license = "Apache-2.0"
+homepage = "https://github.com/opendal-contrib/opendal-service-aistore"
+repository = "https://github.com/opendal-contrib/opendal-service-aistore"
+readme = "README.md"
+keywords = ["opendal", "aistore", "storage"]
+categories = ["filesystem"]
+exclude = ["/fixtures/", "/.github/"]
+
+[lints.clippy]
+unused_async = "warn"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+http = "1.4"
+log = "0.4"
+opendal-core = { version = "0.60.0", default-features = false }
+percent-encoding = "2"
+serde = { version = "1", default-features = false, features = ["derive"] }
+serde_json = "1"
+url = "2.5"
+
+[dev-dependencies]
+futures = "0.3"
+opendal-core = { version = "0.60.0", features = ["auto-simulate"] }
+opendal-executor-tokio = "0.60.0"
+opendal-http-transport-reqwest = "0.60.0"
+opendal-layer-retry = "0.60.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+uuid = { version = "1", features = ["v4"] }
