@@ -21,10 +21,39 @@ Rust 1.95 or later.
 
 - `stat`
 - `read` (full and ranged reads)
-- `write` (including empty objects, `Content-Type`, and `user_metadata` via `Ais-Custom-Md`)
+- `write` (single-request writes, including empty objects, `Content-Type`, and `user_metadata` via `Ais-Custom-Md`)
 - `delete`
 - `copy`
 - `list` (non-recursive, recursive, prefix filtering, and pagination)
+
+### Behavior and Limitations
+
+- `write` is a single HTTP `PUT`; multipart and resumable writes are not
+  implemented. `Content-Type` is sent in the HTTP header and stored in
+  `Ais-Custom-Md`; a `Content-Type` containing `=` is rejected with
+  `Unsupported`. `user_metadata` keys and values containing `=` are rejected
+  for the same reason.
+- AIStore stores flat object keys and rejects names ending in `/`. There are no
+  standalone directory objects: `create_dir` is unsupported, virtual folders
+  exist while they contain objects, and `delete` on a folder path succeeds
+  without sending a request.
+- `list` supports non-recursive, recursive, literal prefix filtering and
+  pagination (page sizes are clamped to 1–1000). `list_with_start_after` is not
+  advertised because AIStore only supports `start_after` for `ais`, `aws` and
+  `gcp` providers and rejects it for other providers. Entries returned by
+  `list` only include size and version metadata; `last_modified` is not
+  reported from list responses.
+- `copy` is a single-object server-side copy; directory sources or destinations
+  and copying a path to itself are rejected.
+- `delete` sends one request per object deletion and is idempotent: missing
+  objects and directory paths are treated as success.
+- `rename`, `presign`, conditional operations and `create_dir` are unsupported.
+  Paths containing `.` or `..` segments are rejected with `Unsupported`.
+  Ranged reads require HTTP `206 Partial Content`; a `200 OK` response is
+  rejected rather than returning the whole object.
+- AIStore gateways redirect single-object datapath requests to storage target
+  nodes. Clients must be able to reach both the configured gateway endpoint and
+  the advertised target node addresses.
 
 ## Use with `opendal-core`
 
@@ -132,6 +161,22 @@ cargo test --test behavior -- --ignored --nocapture
 
 docker compose -f fixtures/aistore/docker-compose.yml down -v
 ```
+
+## Releasing
+
+The first release (`v0.1.0`) is a manual, separately approved release and is
+never uploaded by the tag workflow. Automatic publishing remains disabled until
+crates.io Trusted Publishing is configured for this repository,
+`.github/workflows/release.yml` and the `release` environment, and the
+repository variable `AISTORE_RELEASE_PUBLISH_ENABLED` is set to `true`. Leave
+that variable unset before then. The workflow always excludes `v0.1.0`,
+including reruns.
+
+For later stable tags, `.github/workflows/release.yml` verifies the signed
+`vX.Y.Z` tag, `main` reachability, successful `ci.yml` push CI on that commit
+and the matching crate version. It publishes through OIDC only when crates.io
+returns HTTP 404 for the exact version, and creates a GitHub release only after
+a successful publish.
 
 ## License
 
