@@ -21,8 +21,9 @@ description = "Community-supported NVIDIA AIStore service implementation for Apa
 license = "Apache-2.0"
 homepage = "https://github.com/opendal-contrib/opendal-service-aistore"
 repository = "https://github.com/opendal-contrib/opendal-service-aistore"
+documentation = "https://docs.rs/opendal-service-aistore"
 readme = "README.md"
-keywords = ["opendal", "aistore", "storage"]
+keywords = ["opendal", "aistore", "nvidia", "storage", "object-storage"]
 categories = ["filesystem"]
 exclude = ["/fixtures/", "/.github/"]
 
