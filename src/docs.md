@@ -55,3 +55,31 @@ async fn main() -> Result<()> {
     Ok(())
 }
 ```
+
+### Via URI
+
+`Operator::new` does not require registration. To build an operator from a URI
+with `Operator::from_uri` or `Operator::via_iter`, register the `aistore` scheme
+with the process-wide [`opendal_core::OperatorRegistry`] first:
+
+```rust,no_run
+use opendal_core::HttpTransporter;
+use opendal_core::OperationContext;
+use opendal_core::Operator;
+use opendal_core::OperatorRegistry;
+use opendal_core::Result;
+use opendal_http_transport_reqwest::ReqwestTransport;
+use opendal_service_aistore::register_aistore_service;
+
+fn main() -> Result<()> {
+    register_aistore_service(OperatorRegistry::get());
+
+    let context = OperationContext::new()
+        .with_http_transport(HttpTransporter::new(ReqwestTransport::default()));
+
+    let op = Operator::from_uri("aistore://127.0.0.1:8080/datasets/train?provider=ais")?
+        .with_context(context);
+    let _ = op;
+    Ok(())
+}
+```

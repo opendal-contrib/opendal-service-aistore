@@ -65,6 +65,34 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps
 
+      - name: Verify package
+        if: matrix.toolchain == 'stable'
+        run: |
+          set -euo pipefail
+          dangling="$(find . -path ./.git -prune -o -path ./target -prune -o -xtype l -print)"
+          if [ -n "${dangling}" ]; then
+            echo "repository contains dangling symlinks:" >&2
+            printf '%s\n' "${dangling}" >&2
+            exit 1
+          fi
+          cargo package --locked
+          metadata="$(cargo metadata --no-deps --format-version 1 --locked)"
+          target_dir="$(jq -r '.target_directory' <<<"${metadata}")"
+          package="$(jq -r '.packages[0] | "\(.name)-\(.version)"' <<<"${metadata}")"
+          archive="${target_dir}/package/${package}.crate"
+          test -f "${archive}"
+          entries="$(tar -tzf "${archive}")"
+          for file in LICENSE NOTICE; do
+            if ! grep -Fqx "${package}/${file}" <<<"${entries}"; then
+              echo "package archive ${archive} is missing ${file}" >&2
+              exit 1
+            fi
+            if ! tar -tvzf "${archive}" "${package}/${file}" | grep -q '^-'; then
+              echo "package archive ${archive} has non-regular ${file}" >&2
+              exit 1
+            fi
+          done
+
   behavior:
     name: AIStore Behavior Tests
     runs-on: ubuntu-latest
