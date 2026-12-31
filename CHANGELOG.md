@@ -33,6 +33,9 @@ Planned for `0.1.0`; not yet published.
 
 ### Fixed
 
-- Reject `.` and `..` path segments, enforce literal prefix matching for
-  listings, treat AIStore's `cannot Walk non-directory` response as an empty
-  listing, and avoid exposing list `atime` as OpenDAL `last_modified`.
+- Reject `.` and `..` path segments in the service path validator
+  (`Operator` 0.60 normalization removes `.` segments before dispatch while
+  retaining `..` segments, which the service rejects), enforce literal prefix
+  matching for listings, treat AIStore's `cannot Walk non-directory` response
+  as an empty listing, and avoid exposing list `atime` as OpenDAL
+  `last_modified`.

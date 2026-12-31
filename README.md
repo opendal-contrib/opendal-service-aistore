@@ -36,7 +36,12 @@ Rust 1.95 or later.
 - AIStore stores flat object keys and rejects names ending in `/`. There are no
   standalone directory objects: `create_dir` is unsupported, virtual folders
   exist while they contain objects, and `delete` on a folder path succeeds
-  without sending a request.
+  without sending a request. The backend itself reports a directory only for
+  `/` and returns `NotFound` when `stat` is called on any valid non-root path
+  ending in `/`. With `opendal-core`'s default `auto-simulate` feature (or an explicit
+  `SimulateLayer`), OpenDAL synthesizes directory `stat` from a one-entry
+  listing, returning `DIR` when the virtual folder contains an object and
+  `NotFound` otherwise.
 - `list` supports non-recursive, recursive, literal prefix filtering and
   pagination (page sizes are clamped to 1–1000). `list_with_start_after` is not
   advertised because AIStore only supports `start_after` for `ais`, `aws` and
@@ -48,9 +53,12 @@ Rust 1.95 or later.
 - `delete` sends one request per object deletion and is idempotent: missing
   objects and directory paths are treated as success.
 - `rename`, `presign`, conditional operations and `create_dir` are unsupported.
-  Paths containing `.` or `..` segments are rejected with `Unsupported`.
-  Ranged reads require HTTP `206 Partial Content`; a `200 OK` response is
-  rejected rather than returning the whole object.
+  The service path validator rejects `.` and `..` segments with `Unsupported`.
+  `Operator` 0.60 path normalization runs before the service: it removes `.`
+  segments, so `delete("a/./b")` addresses `a/b`, and preserves `..` segments,
+  which the service rejects to prevent HTTP URL normalization from targeting
+  another object. Ranged reads require HTTP `206 Partial Content`; a `200 OK`
+  response is rejected rather than returning the whole object.
 - AIStore gateways redirect single-object datapath requests to storage target
   nodes. Clients must be able to reach both the configured gateway endpoint and
   the advertised target node addresses.
